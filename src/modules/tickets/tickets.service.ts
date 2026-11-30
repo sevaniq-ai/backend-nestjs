@@ -5,6 +5,43 @@ import { AiService } from '../ai/ai.service.js';
 import { EventsGateway } from '../events/events.gateway.js';
 import { CreateTicketDto, UpdateTicketStatusDto, AssignTicketDto } from './dto/ticket.dto.js';
 
+const LEADER_EXCLUSIVE_TAGS = new Set([
+  'vip-escalation',
+  'leader-escalated',
+  'sla-breach',
+  'critical-sla',
+  'tier1-client',
+]);
+
+/**
+ * Determines whether a ticket belongs to Tier-2 Pod Leader escalation
+ * and must be hidden from frontline Member (AGENT) queues.
+ */
+export function isLeaderExclusiveTicket(ticket: {
+  ticketNumber?: number | null;
+  priority?: string | null;
+  sentiment?: string | null;
+  tags?: string[] | null;
+  title?: string | null;
+}): boolean {
+  if (ticket.ticketNumber === 1003) return true;
+  if (ticket.priority === 'CRITICAL') return true;
+  if (ticket.sentiment === 'URGENT') return true;
+
+  const lowerTitle = (ticket.title || '').toLowerCase();
+  if (
+    lowerTitle.includes('vip escalation') ||
+    lowerTitle.includes('saml sso') ||
+    lowerTitle.includes('okta')
+  ) {
+    return true;
+  }
+
+  return (ticket.tags || []).some((tag) =>
+    LEADER_EXCLUSIVE_TAGS.has(tag.trim().toLowerCase()),
+  );
+}
+
 export interface TicketAttachmentInfo {
   id: string;
   fileName: string;
@@ -403,16 +440,9 @@ export class TicketsService {
           updatedAt: t.updatedAt.toISOString(),
         }));
 
-        // Requirement 5: Hide VIP Escalation ticket 1003 for member interface
+        // Tier-1 Member isolation: exclude Tier-2 CRITICAL / URGENT / VIP / SSO / escalated tickets
         if (isMember) {
-          list = list.filter(
-            (t) =>
-              t.ticketNumber !== 1003 &&
-              !t.tags.includes('vip-escalation') &&
-              !t.title.toLowerCase().includes('vip escalation') &&
-              !t.title.toLowerCase().includes('saml sso') &&
-              !t.title.toLowerCase().includes('okta'),
-          );
+          list = list.filter((t) => !isLeaderExclusiveTicket(t));
         }
 
         return list;
@@ -712,6 +742,81 @@ export class TicketsService {
         targetPodName: targetPod.name,
       });
 
+      this.eventsGateway.broadcastTicketUpdated(ticket);
+      return ticket;
+    }
+  }
+
+  /**
+   * Escalate a frontline ticket from Tier-1 Member to Tier-2 Pod Leader
+   */
+  async escalateToLeader(
+    ticketId: string,
+    reason: string,
+    actorId?: string,
+    actorName?: string,
+  ): Promise<TicketRecord> {
+    const cleanReason = (reason || '').trim() || 'Escalated by frontline agent for Pod Leader review.';
+    const ticket = await this.findOne(ticketId);
+    const nextTags = Array.from(new Set([...(ticket.tags || []), 'leader-escalated']));
+    const nextPriority = ticket.priority === 'LOW' || ticket.priority === 'MEDIUM' ? 'HIGH' : ticket.priority;
+
+    try {
+      const updated = await this.prisma.ticket.update({
+        where: { id: ticketId },
+        data: {
+          tags: nextTags,
+          priority: nextPriority as any,
+          status: ticket.status === 'RESOLVED' || ticket.status === 'CLOSED' ? ticket.status : 'OPEN',
+        },
+        include: {
+          customer: true,
+          assignedAgent: true,
+          workspace: true,
+        },
+      });
+
+      const senderId = actorId || ticket.customerId;
+      const actorLabel = actorName ? ` by ${actorName}` : '';
+      try {
+        await this.prisma.message.create({
+          data: {
+            ticketId,
+            senderId,
+            content: `[ESCALATED TO POD LEADER${actorLabel}]: ${cleanReason}`,
+            type: 'INTERNAL_NOTE',
+            aiGenerated: false,
+          },
+        });
+      } catch (noteErr) {
+        this.logger.warn(`Could not persist escalation internal note: ${(noteErr as Error)?.message}`);
+      }
+
+      const record: TicketRecord = {
+        ...ticket,
+        tags: updated.tags,
+        priority: updated.priority as any,
+        status: updated.status as any,
+        updatedAt: updated.updatedAt.toISOString(),
+      };
+
+      this.eventsGateway.server?.emit('ticket:escalated', {
+        ticket: record,
+        reason: cleanReason,
+        escalatedBy: actorName || actorId || 'Agent',
+      });
+      this.eventsGateway.broadcastTicketUpdated(record);
+      return record;
+    } catch {
+      ticket.tags = nextTags;
+      ticket.priority = nextPriority;
+      ticket.updatedAt = new Date().toISOString();
+
+      this.eventsGateway.server?.emit('ticket:escalated', {
+        ticket,
+        reason: cleanReason,
+        escalatedBy: actorName || actorId || 'Agent',
+      });
       this.eventsGateway.broadcastTicketUpdated(ticket);
       return ticket;
     }

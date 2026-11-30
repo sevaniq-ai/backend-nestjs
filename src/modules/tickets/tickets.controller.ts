@@ -17,6 +17,7 @@ import {
   UpdateTicketStatusDto,
   AssignTicketDto,
   TransferTicketPodDto,
+  EscalateTicketLeaderDto,
 } from './dto/ticket.dto.js';
 import { Public, Roles } from '../../common/auth/auth.decorators.js';
 import type { AuthenticatedRequest } from '../../common/auth/jwt-auth.guard.js';
@@ -46,13 +47,18 @@ export class TicketsController {
   @ApiQuery({ name: 'isMember', required: false, type: Boolean })
   @ApiQuery({ name: 'workspaceId', required: false, type: String })
   async findAll(
+    @Req() req: AuthenticatedRequest,
     @Query('status') status?: string,
     @Query('priority') priority?: string,
     @Query('search') search?: string,
     @Query('isMember') isMember?: string,
     @Query('workspaceId') workspaceId?: string,
   ): Promise<TicketRecord[]> {
-    return this.ticketsService.findAll(status, priority, search, isMember === 'true', workspaceId);
+    const actorRole = req.user?.role?.toUpperCase();
+    const effectiveIsMember = actorRole
+      ? actorRole === 'AGENT' || actorRole === 'USER'
+      : isMember === 'true';
+    return this.ticketsService.findAll(status, priority, search, effectiveIsMember, workspaceId);
   }
 
   @Get(':id')
@@ -83,6 +89,22 @@ export class TicketsController {
     @Body() dto: TransferTicketPodDto,
   ): Promise<TicketRecord> {
     return this.ticketsService.transferPod(id, dto.targetPodId, dto.handoverNote, dto.actorId);
+  }
+
+  @ApiBearerAuth()
+  @Patch(':id/escalate-leader')
+  @ApiOperation({ summary: 'Escalate a frontline ticket from Member (Tier 1) to Pod Leader (Tier 2)' })
+  async escalateToLeader(
+    @Param('id') id: string,
+    @Body() dto: EscalateTicketLeaderDto,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<TicketRecord> {
+    return this.ticketsService.escalateToLeader(
+      id,
+      dto.reason,
+      req.user?.userId || dto.actorId,
+      dto.actorName || req.user?.username,
+    );
   }
 
   @ApiBearerAuth()

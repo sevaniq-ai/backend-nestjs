@@ -94,3 +94,20 @@ export class TransferTicketPodDto {
   @IsString()
   actorId?: string;
 }
+
+export class EscalateTicketLeaderDto {
+  @ApiProperty({ example: 'Customer refused standard SOP after 2 replies and requested executive SLA review.' })
+  @IsString()
+  @IsNotEmpty()
+  reason: string;
+
+  @ApiPropertyOptional({ example: 'agent-uuid' })
+  @IsOptional()
+  @IsString()
+  actorId?: string;
+
+  @ApiPropertyOptional({ example: 'Mimi' })
+  @IsOptional()
+  @IsString()
+  actorName?: string;
+}
